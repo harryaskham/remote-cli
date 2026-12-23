@@ -79,6 +79,14 @@ persistence preserves the authoritative revision timestamp. Independent stores
 remain independent. Plain `CacheStore` replacement is atomic, not a substitute
 for `SharedSnapshot`'s single-authority revision ordering.
 
+## Compressed answers
+
+`GET /snapshot`, `/snapshot/*`, `/health` and `POST /command` answer in gzip when
+the request has `Accept-Encoding: gzip` and the answer is 1 KiB or more. This
+crate's own clients ask over HTTP; a client that does not ask gets the plain bytes,
+as before. `/events`, errors and Unix sockets are never compressed. A JSON snapshot
+is typically a tenth of its size.
+
 ## HTTP request limits
 
 Headers and bodies have **independent configurable bounds**. The old private
