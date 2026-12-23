@@ -9,12 +9,15 @@ use std::thread;
 use std::time::{Duration, Instant};
 
 use anyhow::{Context, Result, bail};
+use flate2::{Compression, write::GzEncoder};
 
 use crate::cache::CacheStore;
 use crate::config::HttpLimits;
 use crate::snapshot::{Snapshot, unix_now};
 const SSE_KEEPALIVE_SECS: u64 = 15;
 const SSE_DATA_FRAGMENT_BYTES: usize = 1024 * 1024;
+/// A smaller answer fits in a packet or two either way.
+const GZIP_MIN_BYTES: usize = 1024;
 
 #[derive(Clone, Debug)]
 pub struct ProjectedResponse {
@@ -670,12 +673,13 @@ where
     if let Err(error) = read_http_body(&mut stream, &mut request.body, content_length) {
         return write_request_error(&mut stream, &error);
     }
+    let gzip = accepts_gzip(&request.headers);
     let route = request.path.split('?').next().unwrap_or_default();
     match (request.method.as_str(), route) {
         ("GET", "/snapshot") => {
             let body = serde_json::to_vec(&options.shared.snapshot())
                 .context("serialize daemon snapshot")?;
-            write_http_response(&mut stream, "200 OK", "application/json", &body)
+            write_http_answer(&mut stream, gzip, "application/json", &body)
         }
         ("GET", route) if route.starts_with("/snapshot/") => {
             let Some(projector) = &options.projector else {
@@ -694,12 +698,7 @@ where
                     b"unknown snapshot surface\n",
                 );
             };
-            write_http_response(
-                &mut stream,
-                "200 OK",
-                &response.content_type,
-                &response.body,
-            )
+            write_http_answer(&mut stream, gzip, &response.content_type, &response.body)
         }
         ("GET", "/health") => {
             let response = options.health_projector.as_ref().map_or_else(
@@ -711,12 +710,7 @@ where
                 },
                 |projector| Ok(projector(&options.shared.snapshot())),
             )?;
-            write_http_response(
-                &mut stream,
-                "200 OK",
-                &response.content_type,
-                &response.body,
-            )
+            write_http_answer(&mut stream, gzip, &response.content_type, &response.body)
         }
         ("GET", "/events") => serve_sse(
             stream,
@@ -745,9 +739,9 @@ where
                 }
             };
             match handler(&command.operation, command.input) {
-                Ok(output) => write_http_response(
+                Ok(output) => write_http_answer(
                     &mut stream,
-                    "200 OK",
+                    gzip,
                     "application/json",
                     &serde_json::to_vec(&output)?,
                 ),
@@ -931,6 +925,53 @@ fn query_parameter(path: &str, key: &str) -> Option<String> {
             .find(|(name, _)| name == key)
             .map(|(_, value)| value.into_owned())
     })
+}
+
+/// Whether the client asked for gzip. One that names no encoding gets none.
+fn accepts_gzip(headers: &BTreeMap<String, String>) -> bool {
+    let mut any = false;
+    for offer in headers
+        .get("accept-encoding")
+        .map_or("", String::as_str)
+        .split(',')
+    {
+        let mut parts = offer.split(';');
+        let name = parts.next().unwrap_or_default().trim();
+        let refused = parts.any(|part| {
+            part.trim()
+                .strip_prefix("q=")
+                .is_some_and(|weight| weight.trim().parse::<f32>().is_ok_and(|q| q <= 0.0))
+        });
+        if name.eq_ignore_ascii_case("gzip") || name.eq_ignore_ascii_case("x-gzip") {
+            return !refused;
+        }
+        any |= name == "*" && !refused;
+    }
+    any
+}
+
+/// A successful answer, compressed for a client that asked and when it is worth it.
+fn write_http_answer(
+    stream: &mut impl Write,
+    gzip: bool,
+    content_type: &str,
+    body: &[u8],
+) -> Result<()> {
+    if !gzip || body.len() < GZIP_MIN_BYTES {
+        return write_http_response(stream, "200 OK", content_type, body);
+    }
+    // The fastest level: a snapshot of many megabytes is asked for every few seconds.
+    let mut packed = GzEncoder::new(Vec::with_capacity(body.len() / 8), Compression::fast());
+    packed.write_all(body).context("compress answer")?;
+    let packed = packed.finish().context("compress answer")?;
+    write!(
+        stream,
+        "HTTP/1.1 200 OK\r\nContent-Type: {content_type}\r\nContent-Encoding: gzip\r\nVary: Accept-Encoding\r\nContent-Length: {}\r\nCache-Control: no-store\r\nConnection: close\r\n\r\n",
+        packed.len()
+    )?;
+    stream.write_all(&packed)?;
+    stream.flush()?;
+    Ok(())
 }
 
 fn write_http_response(
@@ -1117,6 +1158,115 @@ mod tests {
                 .starts_with("HTTP/1.1 202")
         );
         assert_eq!(shared.take_refresh_request().as_deref(), Some("mail"));
+    }
+
+    /// The head and the raw body of one request, with the given Accept-Encoding.
+    fn answer(
+        address: SocketAddr,
+        token: &str,
+        request: &str,
+        encoding: Option<&str>,
+        input: &str,
+    ) -> (String, Vec<u8>) {
+        let mut stream = TcpStream::connect(address).unwrap();
+        let encoding = encoding.map_or_else(String::new, |e| format!("Accept-Encoding: {e}\r\n"));
+        write!(
+            stream,
+            "{request} HTTP/1.1\r\nHost: localhost\r\nAuthorization: Bearer {token}\r\n{encoding}Content-Length: {}\r\n\r\n{input}",
+            input.len()
+        )
+        .unwrap();
+        let mut bytes = Vec::new();
+        stream.read_to_end(&mut bytes).unwrap();
+        let end = bytes.windows(4).position(|w| w == b"\r\n\r\n").unwrap();
+        let head = String::from_utf8(bytes[..end].to_vec()).unwrap();
+        assert!(head.contains(&format!("Content-Length: {}", bytes.len() - end - 4)));
+        (head, bytes[end + 4..].to_vec())
+    }
+
+    #[test]
+    fn answers_are_compressed_only_for_clients_that_ask() {
+        let dir = tempfile::tempdir().unwrap();
+        let store = CacheStore::new(dir.path().join("state.json"));
+        let shared = Arc::new(SharedSnapshot::new(
+            State {
+                value: "point,".repeat(100_000),
+                ..State::default()
+            },
+            store,
+        ));
+        let token_path = dir.path().join("token");
+        let token = crate::load_or_create_token(&token_path).unwrap();
+        let mut options = ServerOptions::new(shared, token.clone());
+        options.command_handler = Some(Arc::new(|_, input| Ok(input)));
+        let handle = start_server(options).unwrap();
+        let address = handle.http_address.unwrap();
+
+        let (head, plain) = answer(address, &token, "GET /snapshot", None, "");
+        assert!(!head.contains("Content-Encoding"));
+        for refused in ["identity", "gzip;q=0, *", "gzip; q=0.0", "br"] {
+            let (head, body) = answer(address, &token, "GET /snapshot", Some(refused), "");
+            assert!(!head.contains("Content-Encoding"), "{refused}");
+            assert_eq!(body, plain);
+        }
+        for asked in ["gzip", "br, GZIP;q=0.5", "*"] {
+            let (head, body) = answer(address, &token, "GET /snapshot", Some(asked), "");
+            assert!(head.contains("Content-Encoding: gzip"), "{asked}");
+            assert!(body.len() * 20 < plain.len());
+            let mut unpacked = Vec::new();
+            flate2::read::GzDecoder::new(&body[..])
+                .read_to_end(&mut unpacked)
+                .unwrap();
+            assert_eq!(unpacked, plain);
+        }
+        // Not worth it for a short answer, and errors stay readable.
+        let (head, _) = answer(address, &token, "GET /health", Some("gzip"), "");
+        assert!(!head.contains("Content-Encoding"));
+        let (head, _) = answer(address, "wrong", "GET /snapshot", Some("gzip"), "");
+        assert!(head.starts_with("HTTP/1.1 401") && !head.contains("Content-Encoding"));
+        let input = format!(
+            "{{\"operation\":\"echo\",\"input\":\"{}\"}}",
+            "b".repeat(5000)
+        );
+        let (head, body) = answer(address, &token, "POST /command", Some("gzip"), &input);
+        assert!(head.contains("Content-Encoding: gzip") && body.len() < 200);
+
+        // This crate's own client asks, and unpacks what it gets.
+        let endpoint = format!("http://{address}");
+        let state: State = crate::fetch_json(&endpoint, &token_path, "/snapshot").unwrap();
+        assert_eq!(state.value.len(), 600_000);
+        let request = CommandRequest {
+            operation: "echo".into(),
+            input: serde_json::json!("c".repeat(5000)),
+        };
+        let echo: String = crate::post_json(&endpoint, &token_path, "/command", &request).unwrap();
+        assert_eq!(echo.len(), 5000);
+    }
+
+    #[test]
+    fn an_event_stream_is_never_compressed() {
+        let dir = tempfile::tempdir().unwrap();
+        let store = CacheStore::new(dir.path().join("state.json"));
+        let state = State {
+            value: "point,".repeat(1000),
+            ..State::default()
+        };
+        let token = "e".repeat(64);
+        let handle = start_server(ServerOptions::new(
+            Arc::new(SharedSnapshot::new(state, store)),
+            token.clone(),
+        ))
+        .unwrap();
+        let mut stream = TcpStream::connect(handle.http_address.unwrap()).unwrap();
+        write!(
+            stream,
+            "GET /events HTTP/1.1\r\nHost: localhost\r\nAuthorization: Bearer {token}\r\nAccept-Encoding: gzip\r\n\r\n"
+        )
+        .unwrap();
+        let mut first = [0_u8; 2048];
+        stream.read_exact(&mut first).unwrap();
+        let first = String::from_utf8_lossy(&first);
+        assert!(first.contains("event: snapshot") && !first.contains("Content-Encoding"));
     }
 
     #[test]
