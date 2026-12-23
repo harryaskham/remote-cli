@@ -130,6 +130,10 @@ hosts should choose limits appropriate for their domain rather than disabling
 bounds entirely. `post_json` already sends length-delimited JSON and needs no
 special client option for larger bodies.
 
+A refused request is answered before its body is read. The server then reads what
+is left, at most 256 KiB for half a second, so that the client gets its answer and
+not a connection reset.
+
 ## Nix service mixin
 
 The flake exports `lib.mkDaemonModules`, which generates matching NixOS,

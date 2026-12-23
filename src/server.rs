@@ -1,7 +1,7 @@
 use std::collections::{BTreeMap, VecDeque};
 use std::fs;
 use std::io::{Read, Write};
-use std::net::{IpAddr, Ipv4Addr, Ipv6Addr, SocketAddr, TcpListener};
+use std::net::{IpAddr, Ipv4Addr, Ipv6Addr, SocketAddr, TcpListener, TcpStream};
 use std::path::PathBuf;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Condvar, Mutex, Weak};
@@ -16,6 +16,9 @@ use crate::config::HttpLimits;
 use crate::snapshot::{Snapshot, unix_now};
 const SSE_KEEPALIVE_SECS: u64 = 15;
 const SSE_DATA_FRAGMENT_BYTES: usize = 1024 * 1024;
+/// What is still read from a client that was answered early, and for how long.
+const UNREAD_BYTES: u64 = 256 * 1024;
+const UNREAD_WAIT: Duration = Duration::from_millis(500);
 /// A smaller answer fits in a packet or two either way.
 const GZIP_MIN_BYTES: usize = 1024;
 
@@ -587,12 +590,13 @@ fn accept_tcp<S: Snapshot>(
                 thread::spawn(move || {
                     let _ = stream.set_read_timeout(Some(Duration::from_secs(30)));
                     let _ = stream.set_write_timeout(Some(Duration::from_secs(10)));
-                    if let Err(error) = serve_connection(stream, &options, &stop) {
+                    if let Err(error) = serve_connection(&stream, &options, &stop) {
                         eprintln!(
                             "{} daemon: client connection failed: {error:#}",
                             S::APP_NAME
                         );
                     }
+                    finish_answer(&stream);
                 });
             }
             Err(error) if error.kind() == std::io::ErrorKind::WouldBlock => {
@@ -643,6 +647,22 @@ fn accept_unix<S: Snapshot>(
             }
         }
     }
+}
+
+/// Let the client read its answer before the connection goes.
+///
+/// A refused request is answered before its body is read. Closing with those
+/// bytes unread makes the kernel reset the connection, and a reset can throw
+/// away the answer on its way. So say there is no more to come, and read what
+/// is left: a little, for a moment.
+fn finish_answer(stream: &TcpStream) {
+    if stream.shutdown(std::net::Shutdown::Write).is_err()
+        || stream.set_read_timeout(Some(UNREAD_WAIT)).is_err()
+    {
+        return;
+    }
+    let mut left = stream.take(UNREAD_BYTES);
+    let _ = std::io::copy(&mut left, &mut std::io::sink());
 }
 
 #[allow(clippy::too_many_lines)]
@@ -1128,6 +1148,61 @@ mod tests {
 
     fn raw_http(address: SocketAddr, token: Option<&str>, method: &str, path: &str) -> String {
         try_raw_http(address, token, method, path).unwrap()
+    }
+
+    fn serve_value(value: &str) -> (ServerHandle, SocketAddr, String, tempfile::TempDir) {
+        let dir = tempfile::tempdir().unwrap();
+        let shared = Arc::new(SharedSnapshot::new(
+            State {
+                value: value.into(),
+                ..State::default()
+            },
+            CacheStore::new(dir.path().join("state.json")),
+        ));
+        let token = "x".repeat(64);
+        let handle = start_server(ServerOptions::new(shared, token.clone())).unwrap();
+        let address = handle.http_address.unwrap();
+        (handle, address, token, dir)
+    }
+
+    #[test]
+    fn a_refused_request_with_a_body_gets_its_answer_not_a_reset() {
+        let (_handle, address, _token, _dir) = serve_value("hello");
+        for size in [40, 4_000, 100_000] {
+            for turn in 0..40 {
+                let mut stream = TcpStream::connect(address).unwrap();
+                write!(
+                    stream,
+                    "POST /command HTTP/1.1\r\nHost: x\r\nContent-Length: {size}\r\n\r\n"
+                )
+                .unwrap();
+                // As HTTP libraries do: the body leaves on its own, and the
+                // refusal can be there first.
+                if turn % 2 == 0 {
+                    thread::sleep(Duration::from_millis(2));
+                }
+                stream.write_all(&vec![b' '; size]).unwrap();
+                let mut answer = String::new();
+                stream.read_to_string(&mut answer).unwrap();
+                assert!(answer.starts_with("HTTP/1.1 401"), "{answer}");
+            }
+        }
+    }
+
+    #[test]
+    fn a_refused_client_that_says_nothing_more_is_let_go() {
+        let (_handle, address, _token, _dir) = serve_value("hello");
+        let started = Instant::now();
+        let mut stream = TcpStream::connect(address).unwrap();
+        write!(
+            stream,
+            "POST /command HTTP/1.1\r\nContent-Length: 900000\r\n\r\n"
+        )
+        .unwrap();
+        let mut answer = String::new();
+        stream.read_to_string(&mut answer).unwrap();
+        assert!(answer.starts_with("HTTP/1.1 401"));
+        assert!(started.elapsed() < Duration::from_secs(2));
     }
 
     #[test]
